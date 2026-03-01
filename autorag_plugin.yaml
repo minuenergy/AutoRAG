@@ -1,0 +1,516 @@
+plugin:
+  name: autorag
+  version: "1.0.0"
+  description: >
+    AutoRAG — Automated RAG Pipeline Optimization.
+    Parse documents, chunk passages, generate QA datasets, evaluate
+    full retrieval-augmented generation pipelines, and deploy the best
+    performing configuration as an API or web service.
+  author: AutoRAG Team
+  homepage: https://github.com/Marker-Inc-Korea/AutoRAG
+  tags: [rag, llm, evaluation, retrieval, automl]
+
+skills:
+
+  # ─────────────────────────────────────────────
+  # Category 1 · Data Pipeline
+  # ─────────────────────────────────────────────
+
+  - name: parse_documents
+    category: data_pipeline
+    description: >
+      Parse raw documents (PDF, CSV, HTML, JSON, Markdown, XML, etc.)
+      into structured text using AutoRAG's Parser.
+    parameters:
+      - name: data_path_glob
+        type: string
+        required: true
+        description: "Glob pattern for input files, e.g. /data/*.pdf"
+      - name: project_dir
+        type: string
+        required: false
+        description: "Output directory for results (default: current dir)"
+      - name: yaml_path
+        type: string
+        required: false
+        description: "Path to parse_config.yaml (auto-generated if omitted)"
+      - name: all_files
+        type: boolean
+        required: false
+        default: false
+        description: "Use one module for all file types instead of per-type modules"
+    output:
+      files:
+        - parsed_result.parquet
+        - "{file_type}.parquet"
+        - summary.csv
+      schema:
+        columns: [texts, path, page, last_modified_datetime]
+    example:
+      input:
+        data_path_glob: "/data/docs/*.pdf"
+        project_dir: "/output/parse"
+      code: |
+        from autorag.parser import Parser
+        parser = Parser(
+            data_path_glob="/data/docs/*.pdf",
+            project_dir="/output/parse",
+        )
+        parser.start_parsing("parse_config.yaml")
+    prompt: |
+      Parse documents matching the glob pattern using AutoRAG.
+      If no yaml_path is provided, auto-generate a parse_config.yaml based on file extensions found.
+      Run the Parser, then report the output files created and their schemas.
+      Key output columns: texts (str), path (str), page (int), last_modified_datetime (datetime).
+
+  - name: chunk_documents
+    category: data_pipeline
+    description: >
+      Split parsed documents into smaller passages using AutoRAG's Chunker.
+      Supports LlamaIndex (Token, Sentence, SentenceWindow, Semantic) and
+      LangChain (RecursiveCharacter, Character) methods.
+    parameters:
+      - name: parsed_data_path
+        type: string
+        required: true
+        description: "Path to parsed_result.parquet from the parse step"
+      - name: project_dir
+        type: string
+        required: false
+        description: "Output directory for chunked results (default: current dir)"
+      - name: yaml_path
+        type: string
+        required: false
+        description: "Path to chunk_config.yaml (auto-generated if omitted)"
+      - name: chunk_method
+        type: string
+        required: false
+        default: Token
+        description: "Chunking method: Token | Sentence | SentenceWindow | Semantic_llama_index | RecursiveCharacter | Character"
+      - name: chunk_size
+        type: integer
+        required: false
+        default: 1024
+        description: "Chunk size in tokens or characters"
+      - name: chunk_overlap
+        type: integer
+        required: false
+        default: 24
+        description: "Overlap between consecutive chunks"
+      - name: add_file_name
+        type: string
+        required: false
+        description: "Prepend filename to each chunk: en | ko | ja"
+    output:
+      files:
+        - "{N}.parquet"
+        - summary.csv
+      schema:
+        columns: [doc_id, contents, path, start_end_idx, metadata]
+    example:
+      input:
+        parsed_data_path: "/output/parse/parsed_result.parquet"
+        chunk_method: Token
+        chunk_size: 512
+      code: |
+        from autorag.chunker import Chunker
+        chunker = Chunker.from_parquet(
+            parsed_data_path="/output/parse/parsed_result.parquet",
+            project_dir="/output/chunk",
+        )
+        chunker.start_chunking("chunk_config.yaml")
+    prompt: |
+      Chunk the parsed documents using AutoRAG.
+      If no yaml_path is provided, auto-generate a chunk_config.yaml using the given parameters.
+      Run the Chunker, then report each output parquet file and the chunking method used.
+      Key output columns: doc_id (UUID str), contents (str), path (str), start_end_idx (Tuple[int,int]), metadata (Dict).
+
+  - name: generate_qa_dataset
+    category: data_pipeline
+    description: >
+      Generate a QA (Question-Answer) dataset from a chunked corpus using an LLM.
+      Produces qa.parquet and corpus.parquet for AutoRAG evaluation.
+    parameters:
+      - name: corpus_parquet_path
+        type: string
+        required: true
+        description: "Path to the chunked corpus parquet file"
+      - name: output_dir
+        type: string
+        required: true
+        description: "Directory to save qa.parquet and corpus.parquet"
+      - name: llm_provider
+        type: string
+        required: false
+        default: openai
+        description: "LLM provider for generation: openai | anthropic | huggingface"
+      - name: model
+        type: string
+        required: false
+        default: gpt-4o-mini
+        description: "Model name, e.g. gpt-4o-mini or claude-3-5-haiku-20241022"
+      - name: num_questions
+        type: integer
+        required: false
+        description: "Number of QA pairs to generate (default: one per passage)"
+      - name: batch_size
+        type: integer
+        required: false
+        default: 32
+        description: "Batch size for async LLM API calls"
+    output:
+      files:
+        - qa.parquet
+        - corpus.parquet
+      schema:
+        qa_columns: [qid, query, retrieval_gt, generation_gt]
+        corpus_columns: [doc_id, contents, path, start_end_idx, metadata]
+    example:
+      input:
+        corpus_parquet_path: "/output/chunk/0.parquet"
+        output_dir: "/output/data"
+        llm_provider: openai
+        model: gpt-4o-mini
+      code: |
+        import pandas as pd
+        from autorag.data.qa.schema import Corpus
+        from autorag.data.qa.sample import random_single_hop
+        from autorag.data.qa.query.openai_gen_query import query_gen_openai
+
+        corpus_df = pd.read_parquet("/output/chunk/0.parquet")
+        corpus = Corpus(corpus_df)
+        qa = corpus.sample(random_single_hop, n=100)
+        # Add query generation step via batch_apply
+        qa.to_parquet("/output/data/qa.parquet", "/output/data/corpus.parquet")
+    prompt: |
+      Generate a QA dataset from the corpus using AutoRAG's QA generation pipeline.
+      Sample passages, generate questions (and optionally answers) with the specified LLM.
+      Save to qa.parquet and corpus.parquet in output_dir.
+      Remind the user to set OPENAI_API_KEY or ANTHROPIC_API_KEY as needed.
+
+  # ─────────────────────────────────────────────
+  # Category 2 · Pipeline Evaluation
+  # ─────────────────────────────────────────────
+
+  - name: validate_config
+    category: evaluation
+    description: >
+      Validate an AutoRAG pipeline configuration YAML before running a full evaluation.
+      Tests a small subset of the data to verify modules and data schemas are correct.
+    parameters:
+      - name: config
+        type: string
+        required: true
+        description: "Path to pipeline config YAML file"
+      - name: qa_data_path
+        type: string
+        required: true
+        description: "Path to qa.parquet"
+      - name: corpus_data_path
+        type: string
+        required: true
+        description: "Path to corpus.parquet"
+    example:
+      input:
+        config: "./config.yaml"
+        qa_data_path: "./data/qa.parquet"
+        corpus_data_path: "./data/corpus.parquet"
+      command: "autorag validate --config ./config.yaml --qa_data_path ./data/qa.parquet --corpus_data_path ./data/corpus.parquet"
+    prompt: |
+      Validate the AutoRAG config using the Validator class or CLI.
+      Report whether validation passed or failed.
+      If failed, explain the error and suggest fixes.
+
+  - name: evaluate_pipeline
+    category: evaluation
+    description: >
+      Run a full AutoRAG RAG pipeline evaluation trial.
+      Tests all specified modules and selects the best combination per node.
+    parameters:
+      - name: config
+        type: string
+        required: true
+        description: "Path to pipeline config YAML file"
+      - name: qa_data_path
+        type: string
+        required: true
+        description: "Path to qa.parquet"
+      - name: corpus_data_path
+        type: string
+        required: true
+        description: "Path to corpus.parquet"
+      - name: project_dir
+        type: string
+        required: false
+        description: "Output directory for trial results (default: current dir)"
+      - name: skip_validation
+        type: boolean
+        required: false
+        default: false
+        description: "Skip pre-evaluation validation"
+    output:
+      structure: |
+        project_dir/
+        └── {trial_number}/
+            ├── {node_type}/
+            │   ├── 0.parquet
+            │   └── summary.csv
+            └── summary.csv
+    example:
+      input:
+        config: "./config.yaml"
+        qa_data_path: "./data/qa.parquet"
+        corpus_data_path: "./data/corpus.parquet"
+        project_dir: "./my_project"
+      command: "autorag evaluate --config ./config.yaml --qa_data_path ./data/qa.parquet --corpus_data_path ./data/corpus.parquet --project_dir ./my_project"
+    prompt: |
+      Run a full AutoRAG evaluation trial.
+      Warn about potential long runtime depending on config complexity.
+      Run validate first unless skip_validation is true.
+      Report the trial directory created and progress.
+
+  - name: restart_evaluation
+    category: evaluation
+    description: >
+      Resume an interrupted or failed AutoRAG evaluation trial from where it stopped.
+      Preserves already-computed results and re-runs only unfinished nodes.
+    parameters:
+      - name: trial_path
+        type: string
+        required: true
+        description: "Path to the trial directory to resume, e.g. ./project/0"
+    example:
+      input:
+        trial_path: "./my_project/0"
+      command: "autorag restart_evaluate --trial_path ./my_project/0"
+    prompt: |
+      Restart an interrupted AutoRAG evaluation trial.
+      The qa.parquet and corpus.parquet are loaded automatically from {project_dir}/data/.
+      Report which nodes were already completed and which will be re-run.
+
+  # ─────────────────────────────────────────────
+  # Category 3 · Analysis
+  # ─────────────────────────────────────────────
+
+  - name: extract_best_config
+    category: analysis
+    description: >
+      Extract the optimal pipeline configuration from a completed evaluation trial.
+      Selects the best-performing module and parameters for each node.
+    parameters:
+      - name: trial_path
+        type: string
+        required: true
+        description: "Path to the completed trial directory, e.g. ./project/0"
+      - name: output_path
+        type: string
+        required: false
+        description: "Path to save best_config.yaml (default: {trial_path}/best_config.yaml)"
+    example:
+      input:
+        trial_path: "./my_project/0"
+        output_path: "./best_config.yaml"
+      command: "autorag extract_best_config --trial_path ./my_project/0 --output_path ./best_config.yaml"
+    prompt: |
+      Extract the best pipeline config from the completed trial.
+      Display the resulting YAML and explain each selected module and its metric score.
+
+  - name: view_dashboard
+    category: analysis
+    description: >
+      Launch the AutoRAG evaluation dashboard to visualize trial metrics
+      and compare module performance in a browser.
+    parameters:
+      - name: trial_dir
+        type: string
+        required: true
+        description: "Path to the trial directory"
+      - name: port
+        type: integer
+        required: false
+        default: 7690
+        description: "Port for the dashboard server"
+    example:
+      input:
+        trial_dir: "./my_project/0"
+        port: 7690
+      command: "autorag dashboard --trial_dir ./my_project/0 --port 7690"
+    prompt: |
+      Start the AutoRAG dashboard web server.
+      Report the URL: http://localhost:{port}
+      Instruct the user to open it in a browser and press Ctrl+C to stop.
+
+  - name: inspect_trial_results
+    category: analysis
+    description: >
+      Read and summarize the results of a completed (or in-progress) AutoRAG trial.
+      Shows per-node best modules, metric scores, and overall pipeline recommendation.
+    parameters:
+      - name: trial_path
+        type: string
+        required: true
+        description: "Path to the trial directory to inspect, e.g. ./project/0"
+    example:
+      input:
+        trial_path: "./my_project/0"
+      code: |
+        import pandas as pd, os
+        summary = pd.read_csv("./my_project/0/summary.csv")
+        print(summary.to_string())
+    prompt: |
+      Read all summary.csv files inside the trial directory.
+      Print a formatted report: per-node best module, metric scores, and recommended pipeline.
+      Suggest running /autorag-best-config as next step.
+
+  # ─────────────────────────────────────────────
+  # Category 4 · Deployment
+  # ─────────────────────────────────────────────
+
+  - name: start_api_server
+    category: deployment
+    description: >
+      Launch AutoRAG as a FastAPI REST server.
+      Endpoints: POST /v1/run, POST /v1/retrieve, POST /v1/stream.
+    parameters:
+      - name: trial_dir
+        type: string
+        required: false
+        description: "Path to completed trial directory (use this OR config_path)"
+      - name: config_path
+        type: string
+        required: false
+        description: "Path to best_config YAML file (use this OR trial_dir)"
+      - name: host
+        type: string
+        required: false
+        default: "0.0.0.0"
+        description: "Host address"
+      - name: port
+        type: integer
+        required: false
+        default: 8000
+        description: "Port number"
+      - name: project_dir
+        type: string
+        required: false
+        description: "Project directory (needed with config_path)"
+      - name: remote
+        type: boolean
+        required: false
+        default: false
+        description: "Enable remote/public access mode"
+    example:
+      input:
+        trial_dir: "./my_project/0"
+        port: 8000
+      command: "autorag run_api --trial_dir ./my_project/0 --port 8000"
+    prompt: |
+      Start the AutoRAG FastAPI server.
+      Either trial_dir or config_path is required (not both).
+      Report the server URL and available endpoints with example curl commands.
+
+  - name: start_web_ui
+    category: deployment
+    description: >
+      Launch AutoRAG as an interactive Streamlit chat web application.
+    parameters:
+      - name: trial_path
+        type: string
+        required: false
+        description: "Path to completed trial directory (use this OR yaml_path)"
+      - name: yaml_path
+        type: string
+        required: false
+        description: "Path to best_config YAML file (use this OR trial_path)"
+      - name: project_dir
+        type: string
+        required: false
+        description: "Project directory (needed with yaml_path)"
+    example:
+      input:
+        trial_path: "./my_project/0"
+      command: "autorag run_web --trial_path ./my_project/0"
+    prompt: |
+      Start the AutoRAG Streamlit web app.
+      Either trial_path or yaml_path is required.
+      Report the Streamlit URL: http://localhost:8501
+
+  - name: run_query
+    category: deployment
+    description: >
+      Execute a single query through an AutoRAG pipeline and return
+      the generated answer with retrieved passages.
+    parameters:
+      - name: trial_path
+        type: string
+        required: true
+        description: "Path to the completed trial directory"
+      - name: query
+        type: string
+        required: true
+        description: "The question to ask the pipeline"
+      - name: result_column
+        type: string
+        required: false
+        default: generated_texts
+        description: "Result column to return: generated_texts | retrieved_contents"
+    example:
+      input:
+        trial_path: "./my_project/0"
+        query: "What is AutoRAG?"
+      code: |
+        from autorag.deploy import Runner
+        runner = Runner.from_trial_folder("./my_project/0")
+        result = runner.run("What is AutoRAG?")
+        print(result)
+    prompt: |
+      Run the single query through the AutoRAG pipeline.
+      Display: generated answer, retrieved passages (doc_id, score, path, content), and execution time.
+
+  # ─────────────────────────────────────────────
+  # Category 5 · Configuration
+  # ─────────────────────────────────────────────
+
+  - name: generate_config_template
+    category: configuration
+    description: >
+      Generate an AutoRAG pipeline configuration YAML template.
+      Choose between simple (retrieval + generation), compact (+ reranking),
+      or full (all node types) presets.
+    parameters:
+      - name: preset
+        type: string
+        required: false
+        default: simple
+        description: "Template preset: simple | compact | full"
+      - name: vectordb
+        type: string
+        required: false
+        default: chroma
+        description: "Vector database: chroma | pinecone | weaviate | qdrant | milvus"
+      - name: llm_provider
+        type: string
+        required: false
+        default: openai
+        description: "LLM provider: openai | anthropic | huggingface"
+      - name: llm_model
+        type: string
+        required: false
+        default: gpt-4o-mini
+        description: "Specific model name"
+      - name: output_path
+        type: string
+        required: false
+        description: "Where to save the config file"
+    example:
+      input:
+        preset: compact
+        vectordb: chroma
+        llm_provider: openai
+        llm_model: gpt-4o-mini
+        output_path: ./config.yaml
+    prompt: |
+      Generate a pipeline config YAML template matching the requested preset.
+      Save to output_path if specified.
+      Explain each section of the config after generating it.
+      Suggest running /autorag-validate next.
