@@ -1,0 +1,10 @@
+{
+  "name": "autorag",
+  "description": "AutoRAG — Automated RAG pipeline optimization. Parse documents, chunk passages, generate QA datasets, evaluate full retrieval-augmented generation pipelines, and deploy the best performing configuration.",
+  "version": "1.0.0",
+  "author": {
+    "name": "AutoRAG Team"
+  },
+  "homepage": "https://github.com/Marker-Inc-Korea/AutoRAG",
+  "license": "Apache-2.0"
+}
